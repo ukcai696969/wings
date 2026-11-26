@@ -322,6 +322,21 @@ fn system_crash_detection_timeout() -> u64 {
 fn system_crash_detection_clean_exit_codes() -> Vec<i32> {
     vec![0]
 }
+fn system_crash_detection_auto_recovery_enabled() -> bool {
+    false
+}
+fn system_crash_detection_auto_recovery_max_attempts() -> u32 {
+    3
+}
+fn system_crash_detection_auto_recovery_backoff_seconds() -> Vec<u64> {
+    vec![10, 30, 60]
+}
+fn system_crash_detection_auto_recovery_healthy_seconds() -> u64 {
+    300
+}
+fn system_crash_detection_auto_recovery_alert_on_exhausted() -> bool {
+    true
+}
 
 fn system_file_history_enabled() -> bool {
     true
@@ -1077,6 +1092,21 @@ nestify::nest! {
                 pub timeout: u64,
                 #[serde(default = "system_crash_detection_clean_exit_codes")]
                 pub clean_exit_codes: Vec<i32>,
+
+                #[serde(default)]
+                #[schema(inline)]
+                pub auto_recovery: #[derive(ToSchema, Deserialize, Serialize, DefaultFromSerde)] #[serde(default)] pub struct SystemCrashDetectionAutoRecovery {
+                    #[serde(default = "system_crash_detection_auto_recovery_enabled")]
+                    pub enabled: bool,
+                    #[serde(default = "system_crash_detection_auto_recovery_max_attempts")]
+                    pub max_attempts: u32,
+                    #[serde(default = "system_crash_detection_auto_recovery_backoff_seconds")]
+                    pub backoff_seconds: Vec<u64>,
+                    #[serde(default = "system_crash_detection_auto_recovery_healthy_seconds")]
+                    pub healthy_seconds: u64,
+                    #[serde(default = "system_crash_detection_auto_recovery_alert_on_exhausted")]
+                    pub alert_on_exhausted: bool,
+                },
             },
 
             #[serde(default)]

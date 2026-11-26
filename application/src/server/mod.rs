@@ -21,6 +21,7 @@ pub mod bandwidth;
 pub mod collab;
 pub mod configuration;
 pub mod crash_history;
+pub mod crash_recovery;
 pub mod diff;
 pub mod executor;
 pub mod filesystem;
@@ -102,6 +103,8 @@ pub struct InnerServer {
     stopping: AtomicBool,
     last_crash: Mutex<Option<std::time::Instant>>,
     crash_handled: AtomicBool,
+    recovery_state: Mutex<crash_recovery::CrashRecoveryState>,
+    recovery_task: RwLock<Option<tokio::task::JoinHandle<()>>>,
     pub bandwidth_lock: Mutex<()>,
 
     pub user_permissions: permissions::UserPermissionsMap,
@@ -121,6 +124,9 @@ impl Drop for InnerServer {
         }
         if let Some(status_task) = self.status_task.get_mut().take() {
             status_task.abort();
+        }
+        if let Some(recovery_task) = self.recovery_task.get_mut().take() {
+            recovery_task.abort();
         }
     }
 }
@@ -311,6 +317,8 @@ impl Server {
             stopping: AtomicBool::new(false),
             last_crash: Mutex::new(None),
             crash_handled: AtomicBool::new(false),
+            recovery_state: Mutex::new(crash_recovery::CrashRecoveryState::default()),
+            recovery_task: RwLock::new(None),
             bandwidth_lock: Mutex::new(()),
 
             user_permissions: permissions::UserPermissionsMap::default(),
@@ -746,76 +754,9 @@ impl Server {
                                     );
                                 }
 
-                                let mut last_crash_lock = server.last_crash.lock().await;
-                                if let Some(last_crash) = *last_crash_lock {
-                                    if last_crash.elapsed().as_secs()
-                                        < crash_detection.timeout
-                                    {
-                                        tracing::debug!(
-                                            server = %server.uuid,
-                                            "last crash was less than {} seconds ago, aborting automatic restart",
-                                            crash_detection.timeout
-                                        );
-
-                                        server.log_daemon_with_prelude(
-                                            &format!(
-                                                "Aborting automatic restart, last crash occurred less than {} seconds ago.",
-                                                crash_detection.timeout
-                                            ),
-                                        );
-                                        if server.app_state.config.load().docker.delete_container_on_stop {
-                                            tokio::spawn({
-                                                let server = server.clone();
-                                                async move {
-                                                    if let Err(err) = server.filesystem.get_disk_limiter().shutdown().await {
-                                                        tracing::error!(
-                                                            server = %server.uuid,
-                                                            "failed to shutdown disk limiter on server stop: {}",
-                                                            err
-                                                        );
-                                                    }
-                                                }
-                                            });
-
-                                            server.destroy_container().await;
-                                        }
-
-                                        return;
-                                    } else {
-                                        tracing::debug!(
-                                            server = %server.uuid,
-                                            "last crash was more than {} seconds ago, restarting server",
-                                            crash_detection.timeout
-                                        );
-
-                                        last_crash_lock.replace(std::time::Instant::now());
-                                    }
-                                } else {
-                                    tracing::debug!(
-                                        server = %server.uuid,
-                                        "no previous crash recorded, restarting server"
-                                    );
-
-                                    last_crash_lock.replace(std::time::Instant::now());
-                                }
-
-                                drop(last_crash_lock);
-
-                                tracing::info!(
-                                    server = %server.uuid,
-                                    "restarting server due to crash"
-                                );
-
-                                let server = server.clone();
-                                tokio::spawn(async move {
-                                    if let Err(err) = server.start(Some(std::time::Duration::from_secs(5)), false).await {
-                                        tracing::error!(
-                                            server = %server.uuid,
-                                            "failed to start server after crash: {}",
-                                            err
-                                        );
-                                    }
-                                });
+                                server
+                                    .handle_crash_recovery(crash_detection, exit_code, oom_killed)
+                                    .await;
                             }
 
                             break;
@@ -829,6 +770,301 @@ impl Server {
                 old_sender.abort();
             }
         })
+    }
+
+    /// Shuts down the disk limiter and destroys the container, but only when
+    /// the node is configured to delete containers on stop. Shared by the
+    /// crash paths that leave the server offline for good.
+    async fn destroy_container_if_configured(&self) {
+        if !self.app_state.config.load().docker.delete_container_on_stop {
+            return;
+        }
+
+        tokio::spawn({
+            let server = self.clone();
+            async move {
+                if let Err(err) = server.filesystem.get_disk_limiter().shutdown().await {
+                    tracing::error!(
+                        server = %server.uuid,
+                        "failed to shutdown disk limiter on server stop: {err:#}"
+                    );
+                }
+            }
+        });
+
+        self.destroy_container().await;
+    }
+
+    fn send_crash_recovery_event(
+        &self,
+        event: &str,
+        attempt: u32,
+        max_attempts: u32,
+        delay_seconds: u64,
+    ) {
+        self.websocket
+            .send(
+                websocket::WebsocketMessage::builder(
+                    websocket::WebsocketEvent::ServerCrashAutoRecovery,
+                )
+                .structured_arg(json!({
+                    "event": event,
+                    "attempt": attempt,
+                    "max_attempts": max_attempts,
+                    "delay_seconds": delay_seconds,
+                }))
+                .build(),
+            )
+            .ok();
+    }
+
+    /// Decides what happens after a crash was detected and recorded.
+    ///
+    /// With auto-recovery disabled this preserves the previous behaviour
+    /// exactly: the existing `crash_detection.timeout` guard aborts the
+    /// restart when the last crash was too recent, otherwise the server is
+    /// restarted after 5 seconds.
+    ///
+    /// With auto-recovery enabled the timeout guard is skipped — the
+    /// attempt counter and backoff are the crash-loop protection instead —
+    /// and the server is restarted after the policy's backoff delay, up to
+    /// `max_attempts` times, after which it is left offline and the panel
+    /// is alerted (activity + websocket + console message).
+    async fn handle_crash_recovery(
+        &self,
+        crash_detection: configuration::CrashDetection,
+        exit_code: i32,
+        oom_killed: bool,
+    ) {
+        let policy = crash_detection.auto_recovery.clone();
+
+        if !policy.enabled {
+            let mut last_crash_lock = self.last_crash.lock().await;
+            if let Some(last_crash) = *last_crash_lock {
+                if last_crash.elapsed().as_secs() < crash_detection.timeout {
+                    tracing::debug!(
+                        server = %self.uuid,
+                        "last crash was less than {} seconds ago, aborting automatic restart",
+                        crash_detection.timeout
+                    );
+
+                    self.log_daemon_with_prelude(&format!(
+                        "Aborting automatic restart, last crash occurred less than {} seconds ago.",
+                        crash_detection.timeout
+                    ));
+                    drop(last_crash_lock);
+                    self.destroy_container_if_configured().await;
+
+                    return;
+                } else {
+                    tracing::debug!(
+                        server = %self.uuid,
+                        "last crash was more than {} seconds ago, restarting server",
+                        crash_detection.timeout
+                    );
+
+                    last_crash_lock.replace(std::time::Instant::now());
+                }
+            } else {
+                tracing::debug!(
+                    server = %self.uuid,
+                    "no previous crash recorded, restarting server"
+                );
+
+                last_crash_lock.replace(std::time::Instant::now());
+            }
+
+            drop(last_crash_lock);
+
+            tracing::info!(
+                server = %self.uuid,
+                "restarting server due to crash"
+            );
+
+            let server = self.clone();
+            tokio::spawn(async move {
+                if let Err(err) = server
+                    .start(Some(std::time::Duration::from_secs(5)), false)
+                    .await
+                {
+                    tracing::error!(
+                        server = %server.uuid,
+                        "failed to start server after crash: {err}"
+                    );
+                }
+            });
+            return;
+        }
+
+        *self.last_crash.lock().await = Some(std::time::Instant::now());
+
+        let decision = self
+            .recovery_state
+            .lock()
+            .await
+            .record_crash(&policy, std::time::Instant::now());
+
+        let Some(decision) = decision else {
+            return;
+        };
+
+        match decision {
+            crash_recovery::RecoveryDecision::GiveUp { attempts } => {
+                tracing::warn!(
+                    server = %self.uuid,
+                    attempts = attempts,
+                    max_attempts = policy.effective_max_attempts(),
+                    "crash auto-recovery exhausted, leaving server offline"
+                );
+
+                self.activity.log_activity(activity::Activity {
+                    event: activity::ActivityEvent::CrashAutoRecoveryExhausted,
+                    user: None,
+                    ip: None,
+                    metadata: Some(json!({
+                        "exit_code": exit_code,
+                        "oom_killed": oom_killed,
+                        "attempts": attempts,
+                        "max_attempts": policy.effective_max_attempts(),
+                    })),
+                    schedule: None,
+                    timestamp: chrono::Utc::now(),
+                });
+
+                if policy.alert_on_exhausted {
+                    self.send_crash_recovery_event(
+                        "exhausted",
+                        attempts,
+                        policy.effective_max_attempts(),
+                        0,
+                    );
+                }
+
+                self.log_daemon_with_prelude(&format!(
+                    "Crash auto-recovery exhausted after {} attempts, leaving the server offline.",
+                    attempts
+                ));
+                self.destroy_container_if_configured().await;
+            }
+            crash_recovery::RecoveryDecision::RestartAfter { attempt, delay } => {
+                tracing::info!(
+                    server = %self.uuid,
+                    attempt = attempt,
+                    delay_seconds = delay.as_secs(),
+                    "scheduling crash auto-recovery restart"
+                );
+
+                self.activity.log_activity(activity::Activity {
+                    event: activity::ActivityEvent::CrashAutoRecoveryScheduled,
+                    user: None,
+                    ip: None,
+                    metadata: Some(json!({
+                        "exit_code": exit_code,
+                        "oom_killed": oom_killed,
+                        "attempt": attempt,
+                        "max_attempts": policy.effective_max_attempts(),
+                        "delay_seconds": delay.as_secs(),
+                    })),
+                    schedule: None,
+                    timestamp: chrono::Utc::now(),
+                });
+                self.send_crash_recovery_event(
+                    "scheduled",
+                    attempt,
+                    policy.effective_max_attempts(),
+                    delay.as_secs(),
+                );
+                self.log_daemon_with_prelude(&format!(
+                    "Crash auto-recovery: restarting in {}s (attempt {} of {}).",
+                    delay.as_secs(),
+                    attempt,
+                    policy.effective_max_attempts()
+                ));
+
+                let server = self.clone();
+                let healthy_seconds = policy.healthy_seconds;
+                let max_attempts = policy.effective_max_attempts();
+                let handle = tokio::spawn(async move {
+                    tokio::time::sleep(delay).await;
+
+                    // Only restart if nothing else has taken over meanwhile:
+                    // a manual start/stop, a suspend, or an install/restore.
+                    if server.state.get_state() != state::ServerState::Offline
+                        || server.stopping.load(Ordering::SeqCst)
+                        || server.restarting.load(Ordering::SeqCst)
+                        || server.destroying.load(Ordering::SeqCst)
+                        || server.locked_state().is_some()
+                    {
+                        tracing::info!(
+                            server = %server.uuid,
+                            "skipping scheduled crash auto-recovery restart, server state changed"
+                        );
+                        return;
+                    }
+
+                    if let Err(err) = server
+                        .start(Some(std::time::Duration::from_secs(5)), false)
+                        .await
+                    {
+                        tracing::error!(
+                            server = %server.uuid,
+                            "failed to start server after crash auto-recovery delay: {err:#}"
+                        );
+                        server.log_daemon_with_prelude(&format!(
+                            "Crash auto-recovery restart failed: {err:#}"
+                        ));
+                        return;
+                    }
+
+                    // Healthy watch: if the server stays Running for
+                    // healthy_seconds without crashing, the attempt counter
+                    // resets and the next crash starts a fresh episode.
+                    if healthy_seconds == 0 {
+                        return;
+                    }
+                    if !server
+                        .state
+                        .wait_for_state(
+                            state::ServerState::Running,
+                            std::time::Duration::from_secs(600),
+                        )
+                        .await
+                    {
+                        return;
+                    }
+
+                    let mut healthy_for = 0u64;
+                    while healthy_for < healthy_seconds {
+                        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                        if server.state.get_state() != state::ServerState::Running {
+                            return;
+                        }
+                        healthy_for += 1;
+                    }
+
+                    server.recovery_state.lock().await.reset();
+                    server.activity.log_activity(activity::Activity {
+                        event: activity::ActivityEvent::CrashAutoRecoveryRecovered,
+                        user: None,
+                        ip: None,
+                        metadata: Some(json!({
+                            "healthy_seconds": healthy_seconds,
+                            "max_attempts": max_attempts,
+                        })),
+                        schedule: None,
+                        timestamp: chrono::Utc::now(),
+                    });
+                    server.send_crash_recovery_event("recovered", 0, max_attempts, 0);
+                    server.log_daemon_with_prelude(
+                        "Crash auto-recovery: server stayed healthy, recovery counter reset.",
+                    );
+                });
+
+                if let Some(old) = self.recovery_task.write().await.replace(handle) {
+                    old.abort();
+                }
+            }
+        }
     }
 
     pub async fn send_stdin(&self, data: Vec<u8>) -> Result<(), anyhow::Error> {

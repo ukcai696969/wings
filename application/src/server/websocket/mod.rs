@@ -125,6 +125,8 @@ pub enum WebsocketEvent {
     ServerInstallCompleted,
     #[serde(rename = "daemon message")]
     ServerDaemonMessage,
+    #[serde(rename = "crash auto recovery")]
+    ServerCrashAutoRecovery,
     #[serde(rename = "backup started")]
     ServerBackupStarted,
     #[serde(rename = "backup progress")]
@@ -207,6 +209,7 @@ impl WebsocketEvent {
             Self::ServerStats
             | Self::ServerStatus
             | Self::ServerPendingRestart
+            | Self::ServerCrashAutoRecovery
             | Self::ServerImagePullProgress
             | Self::ServerImagePullCompleted
             | Self::ServerInstallStarted

@@ -16,6 +16,13 @@ pub enum ActivityEvent {
     #[serde(rename = "server:crash.detected")]
     CrashDetected,
 
+    #[serde(rename = "server:crash.auto-recovery.scheduled")]
+    CrashAutoRecoveryScheduled,
+    #[serde(rename = "server:crash.auto-recovery.exhausted")]
+    CrashAutoRecoveryExhausted,
+    #[serde(rename = "server:crash.auto-recovery.recovered")]
+    CrashAutoRecoveryRecovered,
+
     #[serde(rename = "server:console.command")]
     ConsoleCommand,
 

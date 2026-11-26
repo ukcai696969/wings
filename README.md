@@ -93,6 +93,38 @@ system:
   # use multiple threads to run chown on server startup
   check_permissions_on_boot_threads: 4
 
+  crash_detection:
+    # whether to detect crashes and restart the server automatically
+    enabled: true
+    # whether a clean exit (an exit code in clean_exit_codes) also counts as a crash
+    detect_clean_exit_as_crash: true
+    # if a server crashes again less than this many seconds after the previous crash, abort the automatic restart
+    timeout: 60
+    # exit codes that count as a clean exit
+    clean_exit_codes:
+    - 0
+
+    auto_recovery:
+      # whether to retry a crashed server with backoff instead of restarting it immediately.
+      # Off by default: with this off, a crash restarts the server after 5 seconds (subject to `timeout` above).
+      # When on, the `timeout` guard above is skipped for that server and the attempt counter + backoff below
+      # is the crash-loop protection instead. Per-server (egg) overrides can disable recovery but never enable
+      # it when the node has it off.
+      enabled: false
+      # maximum number of recovery restarts per crash episode
+      max_attempts: 3
+      # delay in seconds before each attempt, 1-indexed; attempts past the end of the list reuse the last entry
+      backoff_seconds:
+      - 10
+      - 30
+      - 60
+      # seconds a server must stay continuously running for the attempt counter to reset, and the gap between
+      # crashes after which a new episode starts
+      healthy_seconds: 300
+      # whether to alert the panel (activity + websocket + console message) when the attempts are exhausted
+      # and the server is left offline
+      alert_on_exhausted: true
+
   sftp:
     # whether to even enable to sftp (ssh) server
     enabled: true

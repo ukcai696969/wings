@@ -408,6 +408,13 @@ nestify::nest! {
                 pub detect_clean_exit_as_crash: Option<bool>,
                 pub timeout: Option<u64>,
                 pub clean_exit_codes: Option<Vec<i32>>,
+                pub auto_recovery: Option<#[derive(ToSchema, Deserialize, Serialize, DefaultFromSerde, Clone)] #[serde(default)] pub struct ServerConfigurationEggCrashDetectionAutoRecovery {
+                    pub enabled: Option<bool>,
+                    pub max_attempts: Option<u32>,
+                    pub backoff_seconds: Option<Vec<u64>>,
+                    pub healthy_seconds: Option<u64>,
+                    pub alert_on_exhausted: Option<bool>,
+                }>,
             },
         },
 
@@ -523,6 +530,7 @@ pub struct CrashDetection {
     pub detect_clean_exit_as_crash: bool,
     pub timeout: u64,
     pub clean_exit_codes: Vec<i32>,
+    pub auto_recovery: crate::server::crash_recovery::AutoRecoveryPolicy,
 }
 
 impl CrashDetection {
@@ -547,6 +555,32 @@ impl ServerConfigurationEgg {
                 .clean_exit_codes
                 .clone()
                 .unwrap_or_else(|| node.clean_exit_codes.clone()),
+            auto_recovery: {
+                let node = &node.auto_recovery;
+                let egg = egg.auto_recovery.as_ref();
+
+                // Mirror `enabled` above: the node is the master switch, an
+                // egg override can disable recovery but never enable it when
+                // the node has it off.
+                crate::server::crash_recovery::AutoRecoveryPolicy {
+                    enabled: node.enabled
+                        && egg
+                            .and_then(|egg| egg.enabled)
+                            .unwrap_or(true),
+                    max_attempts: egg
+                        .and_then(|egg| egg.max_attempts)
+                        .unwrap_or(node.max_attempts),
+                    backoff_seconds: egg
+                        .and_then(|egg| egg.backoff_seconds.clone())
+                        .unwrap_or_else(|| node.backoff_seconds.clone()),
+                    healthy_seconds: egg
+                        .and_then(|egg| egg.healthy_seconds)
+                        .unwrap_or(node.healthy_seconds),
+                    alert_on_exhausted: egg
+                        .and_then(|egg| egg.alert_on_exhausted)
+                        .unwrap_or(node.alert_on_exhausted),
+                }
+            },
         }
     }
 }
@@ -1454,7 +1488,8 @@ mod tests {
                 parsed.enabled.is_none()
                     && parsed.detect_clean_exit_as_crash.is_none()
                     && parsed.timeout.is_none()
-                    && parsed.clean_exit_codes.is_none(),
+                    && parsed.clean_exit_codes.is_none()
+                    && parsed.auto_recovery.is_none(),
                 "{crash_detection:?}"
             );
         }
@@ -1468,11 +1503,97 @@ mod tests {
             detect_clean_exit_as_crash: true,
             timeout: 60,
             clean_exit_codes: vec![0, 143],
+            auto_recovery: crate::server::crash_recovery::AutoRecoveryPolicy::default(),
         };
         assert!(crash_detection.is_clean_exit(0, false));
         assert!(crash_detection.is_clean_exit(143, false));
         assert!(!crash_detection.is_clean_exit(1, false));
         assert!(!crash_detection.is_clean_exit(0, true));
         assert!(!crash_detection.is_clean_exit(143, true));
+    }
+
+    // CrashDetection::auto_recovery
+    #[test]
+    fn egg_crash_detection_auto_recovery_is_off_by_default() {
+        let config = tokio_test::block_on(async { crate::config::Config::mock() });
+        let effective =
+            egg_crash_detection(ServerConfigurationEggCrashDetection::default())
+                .crash_detection(&config);
+        assert!(!effective.auto_recovery.enabled);
+        assert_eq!(effective.auto_recovery.max_attempts, 3);
+        assert_eq!(effective.auto_recovery.backoff_seconds, vec![10, 30, 60]);
+        assert_eq!(effective.auto_recovery.healthy_seconds, 300);
+        assert!(effective.auto_recovery.alert_on_exhausted);
+    }
+
+    #[test]
+    fn egg_crash_detection_auto_recovery_overrides_win_over_the_node() {
+        let config = tokio_test::block_on(async { crate::config::Config::mock() });
+        let node = &mut config
+            .mutate_in_place_for_testing()
+            .system
+            .crash_detection
+            .auto_recovery;
+        node.enabled = true;
+        node.max_attempts = 5;
+        node.backoff_seconds = vec![5, 15];
+        node.healthy_seconds = 120;
+        node.alert_on_exhausted = false;
+
+        let effective = egg_crash_detection(ServerConfigurationEggCrashDetection {
+            auto_recovery: Some(
+                ServerConfigurationEggCrashDetectionAutoRecovery {
+                    enabled: None,
+                    max_attempts: Some(2),
+                    backoff_seconds: None,
+                    healthy_seconds: Some(60),
+                    alert_on_exhausted: None,
+                },
+            ),
+            ..Default::default()
+        })
+        .crash_detection(&config);
+
+        assert!(effective.auto_recovery.enabled);
+        assert_eq!(effective.auto_recovery.max_attempts, 2);
+        assert_eq!(effective.auto_recovery.backoff_seconds, vec![5, 15]);
+        assert_eq!(effective.auto_recovery.healthy_seconds, 60);
+        assert!(!effective.auto_recovery.alert_on_exhausted);
+    }
+
+    #[test]
+    fn egg_crash_detection_auto_recovery_can_disable_but_never_enable() {
+        let config = tokio_test::block_on(async { crate::config::Config::mock() });
+        for (node_enabled, egg_enabled, expected) in [
+            (true, Some(false), false),
+            (true, Some(true), true),
+            (true, None, true),
+            (false, Some(true), false),
+            (false, None, false),
+        ] {
+            config
+                .mutate_in_place_for_testing()
+                .system
+                .crash_detection
+                .auto_recovery
+                .enabled = node_enabled;
+            let effective = egg_crash_detection(ServerConfigurationEggCrashDetection {
+                auto_recovery: Some(
+                    ServerConfigurationEggCrashDetectionAutoRecovery {
+                        enabled: egg_enabled,
+                        max_attempts: None,
+                        backoff_seconds: None,
+                        healthy_seconds: None,
+                        alert_on_exhausted: None,
+                    },
+                ),
+                ..Default::default()
+            })
+            .crash_detection(&config);
+            assert_eq!(
+                effective.auto_recovery.enabled, expected,
+                "node {node_enabled}, egg {egg_enabled:?}"
+            );
+        }
     }
 }
